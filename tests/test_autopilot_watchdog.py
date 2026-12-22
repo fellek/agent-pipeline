@@ -18,8 +18,14 @@ def watchdog(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "send", sent.append)
     module.sent = sent
     module.pane = ""
+    module.auth = json.dumps({"loggedIn": True, "loginExpiresAt": None})
 
     def run(args, **kwargs):
+        if args[0] == "claude":
+            assert args[1:] == ["auth", "status", "--json"]
+            if isinstance(module.auth, Exception):
+                raise module.auth
+            return subprocess.CompletedProcess(args, 0, stdout=module.auth)
         assert args[:2] == ["tmux", "capture-pane"]
         return subprocess.CompletedProcess(args, 0, stdout=module.pane)
 
@@ -140,6 +146,83 @@ def test_a_finding_that_clears_is_reported_again_later(watchdog):
     watchdog.pane = "Do you want to proceed?"
     watchdog.check(NOW)
     assert len(watchdog.sent) == 2
+
+
+def auth(logged_in, expires_in=None):
+    expires = expires_in and datetime.fromtimestamp(NOW + expires_in, UTC)
+    # The format of Claude Code: milliseconds and Z.
+    text = expires and expires.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return json.dumps({"loggedIn": logged_in, "loginExpiresAt": text})
+
+
+@pytest.mark.parametrize("status", [auth(False), auth(True, -60)])
+def test_missing_login_is_reported_until_the_next_login(watchdog, status):
+    watchdog.auth = status
+    watchdog.check(NOW)
+    watchdog.check(NOW)
+    assert len(watchdog.sent) == 1
+    assert watchdog.sent[0].startswith("autopilot-app: Claude-Login fehlt")
+    assert "systemctl --user restart autopilot-app" in watchdog.sent[0]
+
+    watchdog.auth = auth(True, 3600)
+    watchdog.check(NOW)
+    watchdog.auth = status
+    watchdog.check(NOW)
+    assert len(watchdog.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        auth(True),
+        auth(True, 3600),
+        "no json",
+        FileNotFoundError("claude"),
+        subprocess.TimeoutExpired("claude", 60),
+    ],
+)
+def test_login_or_unknown_status_is_no_finding(watchdog, status):
+    watchdog.auth = status
+    watchdog.check(NOW)
+    watchdog.require_login(NOW)
+    assert watchdog.sent == []
+
+
+def test_start_without_login_shares_the_report_with_the_check(watchdog):
+    watchdog.pane = "Do you want to proceed?"
+    watchdog.check(NOW)
+    watchdog.auth = auth(False)
+    for _ in range(2):
+        with pytest.raises(SystemExit, match="Claude-Login"):
+            watchdog.main(["login"])
+    watchdog.check(NOW)
+    assert ["Eingabe" in text for text in watchdog.sent] == [True, False]
+
+
+def test_start_asks_again_when_the_first_status_is_outdated(watchdog, monkeypatch):
+    answers = [auth(True), auth(False)]
+
+    def run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=answers.pop(0))
+
+    monkeypatch.setattr(watchdog.subprocess, "run", run)
+    with pytest.raises(SystemExit, match="Claude-Login"):
+        watchdog.require_login(NOW)
+    assert len(watchdog.sent) == 1
+
+
+def test_a_failed_login_report_is_sent_on_the_next_try(watchdog, monkeypatch):
+    def fail(text):
+        raise subprocess.CalledProcessError(1, "telegram-send.py")
+
+    watchdog.auth = auth(False)
+    monkeypatch.setattr(watchdog, "send", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        watchdog.require_login(NOW)
+    monkeypatch.setattr(watchdog, "send", watchdog.sent.append)
+    with pytest.raises(SystemExit):
+        watchdog.require_login(NOW)
+    assert len(watchdog.sent) == 1
 
 
 def test_failed_names_the_journal(watchdog):

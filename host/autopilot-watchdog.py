@@ -5,10 +5,12 @@
 delay, so each message is one failed start. `check` runs from a timer: it reports
 a fork or task that has run for 3 hours (without one, a state unchanged that
 long), and a prompt in the tmux session (a permission prompt the Telegram plugin
-did not get through). It sends each finding once, until it changes.
+did not get through), and a missing or expired Claude login, with which the
+session answers nothing. `login` checks only the login, before the service starts
+the session, and exits 1 without one. Each finding is sent once, until it changes.
 
 Usage:
-  autopilot-watchdog.py failed|check
+  autopilot-watchdog.py failed|check|login
 """
 
 import hashlib
@@ -23,6 +25,7 @@ from pathlib import Path
 HOST = Path(__file__).resolve().parent
 TELEGRAM = HOST.parent / "bin" / "telegram-send.py"
 PIPELINE = Path(".pipeline")
+MEMORY = PIPELINE / "watchdog.json"
 STALE_SECONDS = 3 * 3600
 # Waiting for the maintainer or a new issue is no sign of a stuck session.
 IDLE = {"new_issue", "resume", "restart"}
@@ -78,20 +81,60 @@ def prompt(name):
     return f"prompt {digest}", f"Session wartet auf eine Eingabe:\n{tail}"
 
 
-def check(now):
-    name = session()
-    memory = PIPELINE / "watchdog.json"
-    alerted = json.loads(memory.read_text()) if memory.exists() else []
-    findings = [f for f in (stale(now), prompt(name)) if f]
-    sent = [key for key, _ in findings if key in alerted]
+def login(now):
+    try:
+        # Exits 1 without a login.
+        result = subprocess.run(
+            ["claude", "auth", "status", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        status = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        # A missing or broken claude is reported by autopilot-start.sh.
+        return None
+    # Until the session uses an expired login, loggedIn stays true.
+    expires = status.get("loginExpiresAt")
+    expired = expires and datetime.fromisoformat(expires).timestamp() <= now
+    if status.get("loggedIn") is not False and not expired:
+        return None
+    return "login", (
+        "Claude-Login fehlt oder ist abgelaufen, der Autopilot steht und "
+        "antwortet nicht. Auf dem Host als Benutzer des Autopiloten: "
+        "claude auth login, danach systemctl --user restart " + session()
+    )
+
+
+def alerted():
+    return json.loads(MEMORY.read_text()) if MEMORY.exists() else []
+
+
+def report(name, findings, sent):
     PIPELINE.mkdir(exist_ok=True)
     for key, text in findings:
         if key not in sent:
             send(f"{name}: {text}")
             # A later failed send must not repeat this one.
             sent.append(key)
-            memory.write_text(json.dumps(sent))
-    memory.write_text(json.dumps(sent))
+            MEMORY.write_text(json.dumps(sent))
+    MEMORY.write_text(json.dumps(sent))
+
+
+def check(now):
+    name = session()
+    findings = [f for f in (login(now), stale(now), prompt(name)) if f]
+    before = alerted()
+    report(name, findings, [key for key, _ in findings if key in before])
+
+
+def require_login(now):
+    # A call that finds its refresh refused drops the login but still prints the old
+    # status, so only a second one shows it.
+    if finding := login(now) or login(now):
+        report(session(), [finding], alerted())
+        sys.exit(finding[1])
 
 
 def main(argv):
@@ -104,6 +147,8 @@ def main(argv):
             )
         case ["check"]:
             check(time.time())
+        case ["login"]:
+            require_login(time.time())
         case _:
             sys.exit(__doc__)
 
