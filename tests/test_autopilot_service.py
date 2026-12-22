@@ -15,7 +15,13 @@ def run_service(tmp_path, app):
 
     start_args = tmp_path / "start_args"
 
-    def run(start_status=0, live_checks=0, args=()):
+    logins = tmp_path / "logins"
+
+    def run(start_status=0, live_checks=0, args=(), missing_logins=0):
+        write_executable(
+            scripts / "autopilot-watchdog.py",
+            f'echo "$*" >> {logins}; [ "$(wc -l < {logins})" -gt {missing_logins} ]',
+        )
         write_executable(
             scripts / "autopilot-start.sh",
             f'echo "$@" > {start_args}; exit {start_status}',
@@ -53,3 +59,9 @@ def test_returns_start_script_failure(run_service):
 def test_passes_label_to_start_script(run_service, tmp_path):
     run_service(args=("batch-1",))
     assert (tmp_path / "start_args").read_text() == "batch-1\n"
+
+
+def test_starts_once_claude_is_logged_in(run_service, tmp_path):
+    run_service(missing_logins=2)
+    assert (tmp_path / "logins").read_text().splitlines() == ["login"] * 3
+    assert (tmp_path / "start_args").exists()

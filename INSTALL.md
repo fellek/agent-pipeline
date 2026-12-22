@@ -193,7 +193,7 @@ Der Token hat kein Administration-Recht, deshalb von Hand:
    .claude/skills/pipeline/host/install-service.sh
    ```
 
-   Dazu kommen ein Alarm bei jedem Fehlschlag des Dienstes (`-alert.service` über `OnFailure=`) und ein Watchdog alle 15 Minuten (`-watchdog.timer`), die beide über `telegram-send.py` melden ([`autopilot-watchdog.py`](host/autopilot-watchdog.py)). Für dieses Repository aus dem Release-Worktree aufrufen, damit der Dienst nicht den Arbeitsstand ausführt.
+   Dazu kommen ein Alarm bei jedem Fehlschlag des Dienstes (`-alert.service` über `OnFailure=`) und ein Watchdog alle 15 Minuten (`-watchdog.timer`), die beide über `telegram-send.py` melden ([`autopilot-watchdog.py`](host/autopilot-watchdog.py)), auch einen fehlenden oder abgelaufenen Claude-Login. Für dieses Repository aus dem Release-Worktree aufrufen, damit der Dienst nicht den Arbeitsstand ausführt.
 
 ## 8. Prüfen
 
